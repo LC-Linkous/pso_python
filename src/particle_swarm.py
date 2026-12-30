@@ -18,7 +18,9 @@
 import numpy as np
 from numpy.random import Generator, MT19937
 import sys
-np.seterr(all='raise')
+# overflow, divide-by-zero and invalid values are raised so that they can be caught.
+# underflow only rounds a tiny number to 0, so it is not treated as an error
+np.seterr(all='raise', under='ignore')
 
 class swarm:
     # arguments should take the form: 
@@ -95,7 +97,7 @@ class swarm:
                 pass
             else:
                 self.parent.record_params()
-                self.parent.debug_message_printout("Error lbound and ubound must be 1xN-dimensional \
+                self.debug_message_printout("Error lbound and ubound must be 1xN-dimensional \
                                                         arrays  with the same length")
            
         else:
@@ -182,7 +184,12 @@ class swarm:
             self.Flist = []
             self.Fvals = []
             self.vlimit = vlimit
-            self.Mlast = 1*self.ubound
+            # limit for the random search for a feasible location
+            self.max_respawn_tries = 10000
+            # the starting locations have to meet the constraints too
+            for i in range(0, NO_OF_PARTICLES):
+                self.random_bound(i)
+            self.Mlast = 1*self.M[0]
             self.InitDeviation = self.absolute_mean_deviation_of_particles() 
             self.delta_t = self.absolute_mean_deviation_of_particles()/(T_MOD*self.InitDeviation)
 
@@ -200,9 +207,29 @@ class swarm:
                     self.Flist = self.objective_function_evaluation(self.Fvals, self.targets)# abs(self.targets - self.Fvals)
                     self.iter = self.iter + 1
                     self.allow_update = 1
+                    # record the result now, so that the last evaluation is never lost
+                    self.check_global_local(self.Flist, self.current_particle)
                 else:
                     self.allow_update = 0
+            else:
+                self.failed_evaluation(allow_update)
             return noError# return is for error reporting purposes only
+
+    def failed_evaluation(self, allow_update):
+        # The objective function (e.g., a simulation) reported an error, so there is no
+        # fitness for this location.
+        # * step() must not run on the values left over from the previous evaluation
+        # * the attempt counts as an iteration, because the simulation was called. This
+        #   also means that a run where everything fails still ends at maxit
+        # * the particle is moved to a new location, which the next call evaluates
+        # If allow_update is False nothing changes, so the controller can retry the
+        # same location.
+        self.allow_update = 0
+        if allow_update:
+            self.iter = self.iter + 1
+            point = self.random_feasible_point()
+            if point is not None:
+                self.M[self.current_particle] = point
 
     def objective_function_evaluation(self, Fvals, targets):
         #pass in the Fvals & targets so that it's easier to track bugs
@@ -257,7 +284,7 @@ class swarm:
                         Flist[ctr] = abs(t - fv)
 
                 else: #o_thres == 0. #TARGET. default
-                    self.parent.debug_message_printout("ERROR: unrecognized threshold value. Evaluating as TARGET")
+                    self.debug_message_printout("ERROR: unrecognized threshold value. Evaluating as TARGET")
                     Flist[ctr] = abs(t - fv)
 
                 ctr = ctr + 1
@@ -286,48 +313,67 @@ class swarm:
                 update = i+1        
         return update
 
+    def random_feasible_point(self):
+        # Draw a new location that is inside the bounds AND meets the constraints.
+        # Every dimension gets its own random number. (One number shared by all
+        # dimensions only reaches points on the line from lbound to ubound, so a
+        # feasible region away from that line could never be found.)
+        # Returns None if nothing feasible is found in max_respawn_tries draws.
+        variation = self.ubound - self.lbound
+        for i in range(0, self.max_respawn_tries):
+            point = np.round(self.rng.random(len(self.lbound))*variation + self.lbound, self.number_decimals)
+            # rounding can step just outside of a narrow range
+            point = np.clip(point, self.lbound, self.ubound)
+            if self.constr_func(point):
+                return point
+        return None
+
     def random_bound(self, particle):
-        # If particle is out of bounds, bring the particle back in bounds
-        # The first condition checks if constraints are met, 
-        # and the second determines if the values are to large (positive or negative)
-        # and may cause a buffer overflow with large exponents (a bug that was found experimentally)
-        update = self.check_bounds(particle) or not self.constr_func(self.M[particle])
-        if update > 0:
-            while (self.check_bounds(particle) > 0) or (self.constr_func(self.M[particle]) == False):
-                variation = self.ubound - self.lbound
-                self.M[particle] = np.round(
-                    np.squeeze(
-                        self.rng.random() *
-                        np.multiply(np.ones((1, np.shape(self.M)[1])), variation) +
-                        self.lbound
-                    ), self.number_decimals)
-                
-            
-    def reflecting_bound(self, particle):        
-        update = self.check_bounds(particle)
-        constr = self.constr_func(self.M[particle])
-        if (update > 0) and constr:
-            self.M[particle] = 1*self.Mlast
-            NewV = np.multiply(-1,self.V[update-1,particle])
-            self.V[update-1,particle] = NewV
-        if not constr:
-            self.random_bound(particle)
+        # If particle is out of bounds, or does not meet the constraints, respawn it
+        # at a random location that does.
+        if (self.check_bounds(particle) > 0) or not self.constr_func(self.M[particle]):
+            point = self.random_feasible_point()
+            if point is None:
+                # fall back to the best location this particle has already evaluated
+                if np.linalg.norm(self.F_Pb[particle]) < sys.maxsize:
+                    point = 1*self.Pb[particle]
+                else:
+                    msg = "ERROR: no location that meets the constraints was found in " + \
+                        str(self.max_respawn_tries) + " random tries. Check constr_func and the bounds."
+                    self.debug_message_printout(msg)
+                    raise RuntimeError(msg)
+            self.M[particle] = point
+
+    def reflecting_bound(self, particle):
+        # The particle bounces off of the bound: the overshoot is folded back into the
+        # search space, and the velocity is reversed in each dimension that crossed.
+        crossed = (self.M[particle] < self.lbound) | (self.M[particle] > self.ubound)
+        if np.any(crossed):
+            self.V[particle, crossed] = -1*self.V[particle, crossed]
+            # fold the overshoot back from the wall it crossed, in every dimension
+            width = self.ubound - self.lbound
+            width = np.where(width == 0, 1.0, width)
+            offset = np.mod(self.M[particle] - self.lbound, 2*width)
+            self.M[particle] = np.round(self.lbound + np.where(offset > width, 2*width - offset, offset), self.number_decimals)
+            self.M[particle] = np.clip(self.M[particle], self.lbound, self.ubound)
+        # respawn if the constraints are not met
+        self.random_bound(particle)
 
     def absorbing_bound(self, particle):
-        update = self.check_bounds(particle)
-        constr = self.constr_func(self.M[particle])
-        if (update > 0) and constr:
-            self.M[particle] = 1*self.Mlast
-            self.V[particle,update-1] = 0
-        if not constr:
-            self.random_bound(particle)
+        # The particle stops at the bound, and loses its velocity in each dimension
+        # that crossed.
+        crossed = (self.M[particle] < self.lbound) | (self.M[particle] > self.ubound)
+        if np.any(crossed):
+            self.V[particle, crossed] = 0
+            self.M[particle] = np.clip(self.M[particle], self.lbound, self.ubound)
+        # respawn if the constraints are not met
+        self.random_bound(particle)
 
     def invisible_bound(self, particle):
-        update = self.check_bounds(particle) or not self.constr_func(self.M[particle])
-        if update > 0:
-            self.Active[particle] = 0  
-        else:
-            pass            
+        if (self.check_bounds(particle) > 0) or not self.constr_func(self.M[particle]):
+            self.Active[particle] = 0
+            if self.all_inactive():
+                self.debug_message_printout("WARNING: every particle has left the search space (INVISIBLE boundary). Ending the optimization early.")
 
     def handle_bounds(self, particle):
         if self.boundary == 1:
@@ -373,10 +419,15 @@ class swarm:
         max_iter = self.iter >= self.maxit
         return max_iter
     
+    def all_inactive(self):
+        # With the INVISIBLE boundary (4), particles that leave are not evaluated again.
+        # Once all of them have left, iter cannot advance, so the run has to end.
+        return not np.any(self.Active)
+
     def complete(self):
-        done = self.converged() or self.maxed()
+        done = self.converged() or self.maxed() or self.all_inactive()
         return done
-    
+
     def step(self, suppress_output):
         if not suppress_output:
             msg = "\n-----------------------------\n" + \
@@ -398,7 +449,6 @@ class swarm:
 
         if self.allow_update:
             if self.Active[self.current_particle]:
-                self.check_global_local(self.Flist,self.current_particle)
                 self.update_velocity(self.current_particle)
                 self.update_point(self.current_particle)
                 self.handle_bounds(self.current_particle)
